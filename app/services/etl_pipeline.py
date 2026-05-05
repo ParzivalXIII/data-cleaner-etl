@@ -1,9 +1,13 @@
-"""ETL Pipeline - orchestrates the data cleaning flow."""
+"""ETL Pipeline — orchestrates the data cleaning flow.
+
+Depends on SQLModel + pandas (server extras).
+The pure validation logic lives in ``validator.py`` which has no
+SQLModel dependency.
+"""
 
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlmodel import Session
@@ -15,12 +19,14 @@ from app.models.raw_record import RawRecord
 from app.models.cleaned_record import CleanedRecord
 from app.models.quality_report import QualityReport
 from app.rules import get_rules_for_asset_class
-from app.rules.base import Issue, IssueSeverity, CleaningAction
+from app.rules.base import Issue, CleaningAction
+from app.services.validator import (
+    validate_record,
+    has_critical_issues,
+    transform_record,
+)
 
 logger = get_logger(__name__)
-
-# UTC timezone
-UTC_TZ = ZoneInfo("UTC")
 
 
 class ETLPipeline:
@@ -40,39 +46,33 @@ class ETLPipeline:
     def run(self) -> None:
         """Execute the full ETL pipeline."""
         try:
-            # Update status to parsing
             self._update_status("parsing", started_at=True)
 
-            # Get the input file path
             input_path = Path(self.run.input_file_path)
             if not input_path.exists():
                 raise ProcessingError(f"Input file not found: {input_path}")
 
-            # Parse CSV and stage raw records
             df = pd.read_csv(input_path)
             self._stage_raw_records(df)
             total_rows = len(df)
 
-            # Update status to validating
             self._update_status("validating", total_rows=total_rows)
-
-            # Process each row through validation and transformation
             cleaned_records = self._process_records(df)
 
-            # Update status to writing
             self._update_status("writing", valid_rows=len(cleaned_records))
 
-            # Write cleaned records
             if cleaned_records:
                 self.session.add_all(cleaned_records)
                 self.session.flush()
 
-            # Generate quality report
             self._generate_report(total_rows, len(cleaned_records))
-
-            # Mark complete
             self._update_status("completed")
-            logger.info("etl_pipeline_completed", run_id=self.run_id, total=total_rows, valid=len(cleaned_records))
+            logger.info(
+                "etl_pipeline_completed",
+                run_id=self.run_id,
+                total=total_rows,
+                valid=len(cleaned_records),
+            )
 
         except Exception as e:
             logger.error("etl_pipeline_failed", run_id=self.run_id, error=str(e))
@@ -108,8 +108,8 @@ class ETLPipeline:
         logger.info("raw_records_staged", run_id=self.run_id, count=len(records))
 
     def _process_records(self, df: pd.DataFrame) -> list[CleanedRecord]:
-        """Process each record: validate, transform, write."""
-        cleaned_records = []
+        """Validate, transform, and create CleanedRecord instances."""
+        cleaned_records: list[CleanedRecord] = []
         self.issue_counts = {}
         self.issue_breakdown = {}
 
@@ -117,52 +117,36 @@ class ETLPipeline:
         applicable_rules = get_rules_for_asset_class(asset_class)
 
         for idx, row in df.iterrows():
-            # Convert row to dict
-            record = row.to_dict()
+            record: dict[str, Any] = row.to_dict()
             record["row_index"] = idx
 
-            # Validate against rules
-            issues = self._validate_record(record, applicable_rules)
+            # Validate (pure function — no SQLModel dep)
+            context = {"previous_record": self.previous_record}
+            issues = validate_record(record, applicable_rules, context)
+
+            # Track issues for the quality report
+            for issue in issues:
+                self._track_issue(issue)
 
             # Decide action
-            if self._has_critical_issues(issues):
-                # Drop the record
-                cleaned_record = self._create_cleaned_record(
+            if has_critical_issues(issues):
+                cleaned = self._create_cleaned_record(
                     record,
                     CleaningAction.DROPPED,
-                    f"Issues: {', '.join([i.message for i in issues])}"
+                    f"Issues: {', '.join(i.message for i in issues)}",
                 )
             else:
-                # Transform and keep
-                transformed = self._transform_record(record)
-                cleaned_record = self._create_cleaned_record(
+                transformed = transform_record(record)
+                cleaned = self._create_cleaned_record(
                     transformed,
                     CleaningAction.KEPT,
-                    None
+                    None,
                 )
 
-            cleaned_records.append(cleaned_record)
+            cleaned_records.append(cleaned)
             self.previous_record = record
 
         return cleaned_records
-
-    def _validate_record(
-        self, record: dict[str, Any], rules: list
-    ) -> list[Issue]:
-        """Validate a record against all applicable rules."""
-        all_issues = []
-        context = {"previous_record": self.previous_record}
-
-        for rule in rules:
-            try:
-                issues = rule.fn(record, context)
-                for issue in issues:
-                    self._track_issue(issue)
-                    all_issues.append(issue)
-            except Exception as e:
-                logger.warning("rule_execution_error", rule=rule.name, error=str(e))
-
-        return all_issues
 
     def _track_issue(self, issue: Issue) -> None:
         """Track issue for quality report."""
@@ -174,50 +158,23 @@ class ETLPipeline:
             "severity": issue.severity.value,
         })
 
-    def _has_critical_issues(self, issues: list[Issue]) -> bool:
-        """Check if any issues are critical (must drop)."""
-        return any(i.severity == IssueSeverity.ERROR for i in issues)
-
-    def _transform_record(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Transform/normalise record fields."""
-        transformed = record.copy()
-
-        # Normalize timestamp to UTC
-        timestamp_str = transformed.get("timestamp", "")
-        if timestamp_str:
-            try:
-                ts = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
-                if ts.tzinfo:
-                    ts_utc = ts.astimezone(UTC_TZ)
-                else:
-                    # Assume UTC for naive timestamps
-                    ts_utc = ts.replace(tzinfo=UTC_TZ)
-                transformed["timestamp"] = ts_utc
-            except (ValueError, AttributeError):
-                transformed["timestamp"] = datetime.now(UTC_TZ)
-        else:
-            transformed["timestamp"] = datetime.now(UTC_TZ)
-
-        # Normalize symbol (uppercase, strip whitespace)
-        if transformed.get("symbol"):
-            transformed["symbol"] = transformed["symbol"].upper().strip()
-
-        return transformed
-
     def _create_cleaned_record(
         self,
         record: dict[str, Any],
         action: CleaningAction,
         reason: str | None,
     ) -> CleanedRecord:
-        """Create a cleaned record from a processed record dict."""
+        """Create a CleanedRecord from a processed record dict."""
+
         timestamp = record.get("timestamp")
         if isinstance(timestamp, str):
+            # Fallback for dropped rows that were never transformed
+            from zoneinfo import ZoneInfo
             try:
                 ts = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-                timestamp = ts.replace(tzinfo=UTC_TZ) if ts.tzinfo else ts
+                timestamp = ts.replace(tzinfo=ZoneInfo("UTC")) if ts.tzinfo else ts
             except (ValueError, AttributeError):
-                timestamp = datetime.now(UTC_TZ)
+                timestamp = datetime.utcnow()
 
         return CleanedRecord(
             run_id=self.run_id,
